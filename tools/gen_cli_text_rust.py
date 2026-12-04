@@ -130,7 +130,16 @@ A waiting show of a tab already shown by a show that returned at once
 takes that viewer over and ends it. If another waiting show owns the
 viewer, it is left up: the last line is then
 {"done": TAB, "reason": ..., "still_shown": true}; end it with
-`agent-display tab unshow TAB`.""", epilog="""\
+`agent-display tab unshow TAB`.
+
+Size: an interactive view follows the viewer's window. When TigerVNC
+(RemoteResize, on by default) asks for its window's size, only this tab's
+output is resized (640x480 to 7680x4320). Scale auto turns 2 once the
+window is HiDPI-sized (from 2880x1620 pixels, e.g. a maximised viewer on a
+5K or 4K monitor) and stays 2 for the view. The tab gets its size and scale
+back when the viewer ends. --view-only, --no-resize and --size keep the
+size fixed; --size WxH --scale N fit a known monitor. The shared `view`
+(HEADLESS-1) never resizes.""", epilog="""\
 exit status: 0 the condition was met (url-matched, closed; with --wait-viewer
 alone: the viewer disconnected), 3 --timeout first, 4 tab gone, 5 browser
 down, 75 try again, 1 other errors.""")
@@ -142,6 +151,12 @@ p.add_argument('--until-url', metavar='REGEX',
 p.add_argument('--until-closed', action='store_true', help='end the view (exit 0) when the tab closes')
 p.add_argument('--wait-viewer', action='store_true',
                help='stay in the foreground and print viewer events until the viewer disconnects')
+p.add_argument('--size', metavar='WIDTHxHEIGHT',
+               help="fixed size of the tab's output in pixels for this view (e.g. 5120x2880); the viewer can't resize it")
+p.add_argument('--scale', metavar='auto|N',
+               help='scale of the output for this view: 1 to 4 in steps of 0.25, or auto (default: 2 for a HiDPI-sized viewer, else 1)')
+p.add_argument('--no-resize', action='store_true',
+               help="keep the output's current size; --view-only implies it")
 p.add_argument('tab', help=TAB_HELP)
 entries.append(p)
 

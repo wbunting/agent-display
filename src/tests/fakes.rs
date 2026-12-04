@@ -878,6 +878,7 @@ impl FakeSway {
                 return Err(Error::new("sway rejected mode"));
             }
             let (name, size) = rest.split_once(" mode --custom ").unwrap();
+            let size = size.split_whitespace().next().unwrap(); // then e.g. "position X 0"
             let (w, h) = size.split_once('x').unwrap();
             st.sizes.insert(name.to_string(), (w.parse().unwrap(), h.parse().unwrap()));
         } else if let Some((id, rest)) = &con {

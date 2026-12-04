@@ -19,6 +19,13 @@
 //! that returned at once has no waiter, so the next waiting `show` takes it
 //! over (and ends it when its condition is met); one a waiter owns is left
 //! to that waiter, and the other caller's last line says it is still shown.
+//!
+//! The unit's main process is `agent-display vnc-proxy` (vnc_proxy.rs),
+//! which runs wayvnc on an inner socket (`vnc/HEADLESS-N.inner`) and
+//! relays the public one, so that an interactive viewer's window size
+//! resizes only this tab's output (and the proxy puts the output's size
+//! and scale back when the view ends). The state file also records the
+//! view's size options, so a second `show` can't silently ask for others.
 
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -37,6 +44,7 @@ use crate::tab::{
     valid_tab_id,
 };
 use crate::util::{Error, FileLock, Result, mkdir_private, exit, fmt_g, hex, is_socket, py_repr, random_bytes, unlink_missing_ok, which, write_private};
+use crate::vnc_proxy::{self, Scale};
 use crate::{bail, json};
 
 /// How often a foreground `show` checks the tab (URL, still open).
@@ -57,6 +65,10 @@ const STREAM_REOPEN: f64 = 2.0;
 /// A tab poll that keeps timing out is "browser busy" until it has failed
 /// this long (seconds); then the tab is looked up afresh.
 const STALL_RECHECK: f64 = 5.0;
+/// How long `show` waits for a running viewer without its socket to end
+/// (ENDING_TRIES pauses of ENDING_STEP seconds, ~2 s).
+const ENDING_TRIES: usize = 40;
+const ENDING_STEP: f64 = 0.05;
 /// wayvnc's own kill timer runs this much past the view's deadline, so a
 /// foreground `show` always reaches its deadline (exit 3) first.
 pub const VIEWER_GRACE: f64 = 2.0;
@@ -68,6 +80,11 @@ pub fn viewer_unit(output: &str) -> String {
 
 pub fn viewer_socket(ctx: &Ctx, output: &str) -> PathBuf {
     ctx.vnc_dir().join(format!("{output}.sock"))
+}
+
+/// wayvnc's own socket, behind the proxy on `viewer_socket`.
+pub fn viewer_upstream(ctx: &Ctx, output: &str) -> PathBuf {
+    ctx.vnc_dir().join(format!("{output}.inner"))
 }
 
 pub fn viewer_control(ctx: &Ctx, output: &str) -> PathBuf {
@@ -114,6 +131,71 @@ struct ViewerState {
     token: String,
     /// A waiting `show` owns it (it will end the view).
     waiter: bool,
+    /// The view's size options (None: not recorded, an older viewer).
+    sizing: Option<Sizing>,
+}
+
+/// How a view sizes the tab's output.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sizing {
+    /// The viewer's window size resizes the output.
+    pub resize: bool,
+    /// Fixed size (`--size`).
+    pub size: Option<(u32, u32)>,
+    pub scale: Scale,
+}
+
+impl Sizing {
+    /// From `tab show`'s options (usage errors exit 2).
+    pub fn from_opts(s: &ShowOpts) -> Result<Sizing> {
+        let usage = |m: String| Error::new(m).with_code(exit::USAGE);
+        let size = s.size.as_deref().map(vnc_proxy::parse_size).transpose().map_err(usage)?;
+        let scale = s.scale.as_deref().map(vnc_proxy::parse_scale).transpose().map_err(usage)?.unwrap_or(Scale::Auto);
+        // A view-only human can't drive the tab, so the agent still does:
+        // its viewport doesn't change under it. --size is a fixed size.
+        Ok(Sizing { resize: !(s.view_only || s.no_resize || size.is_some()), size, scale })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "resize": self.resize,
+            "size": self.size.map(|(w, h)| format!("{w}x{h}")),
+            "scale": self.scale.arg(),
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Sizing> {
+        let v = v.get("sizing")?;
+        Some(Sizing {
+            resize: v.get("resize")?.as_bool()?,
+            size: match v.get("size")? {
+                Value::Null => None,
+                s => Some(vnc_proxy::parse_size(s.as_str()?).ok()?),
+            },
+            scale: vnc_proxy::parse_scale(v.get("scale")?.as_str()?).ok()?,
+        })
+    }
+
+    /// Why a running view with `self` doesn't serve `want`, if it doesn't:
+    /// only what the caller asked for explicitly counts.
+    fn conflict(running: Option<&Sizing>, want: &Sizing, s: &ShowOpts) -> Option<String> {
+        let explicit = s.size.is_some() || s.scale.is_some() || s.no_resize;
+        let Some(r) = running else {
+            return explicit.then(|| "with unknown size options".to_string());
+        };
+        let fixed = |x: &Sizing| match x.size {
+            Some((w, h)) => format!("at a fixed {w}x{h}"),
+            None if x.resize => "resizing with the viewer".to_string(),
+            None => "at a fixed size".to_string(),
+        };
+        if (s.size.is_some() && r.size != want.size) || (s.no_resize && r.resize) {
+            return Some(fixed(r));
+        }
+        if s.scale.is_some() && r.scale != want.scale {
+            return Some(format!("with --scale {}", r.scale.arg()));
+        }
+        None
+    }
 }
 
 fn read_state(ctx: &Ctx, output: &str) -> Option<ViewerState> {
@@ -124,11 +206,15 @@ fn read_state(ctx: &Ctx, output: &str) -> Option<ViewerState> {
         token: v.get("token")?.as_str()?.to_string(),
         // Not recorded: assume owned, never take it over.
         waiter: v.get("waiter").and_then(Value::as_bool).unwrap_or(true),
+        sizing: Sizing::from_json(&v),
     })
 }
 
 fn write_state(ctx: &Ctx, output: &str, st: &ViewerState) -> Result<()> {
-    let record = json!({"view_only": st.view_only, "expires": st.expires, "token": st.token, "waiter": st.waiter});
+    let mut record = json!({"view_only": st.view_only, "expires": st.expires, "token": st.token, "waiter": st.waiter});
+    if let Some(sz) = &st.sizing {
+        record["sizing"] = sz.to_json();
+    }
     write_private(&viewer_state(ctx, output), &json::dumps(&record, true))
 }
 
@@ -166,7 +252,8 @@ pub enum Stop<'a> {
 /// removed once the stop succeeded or the unit is confirmed inactive. A
 /// failed stop keeps them (and is an Err, exit 75) so `tab unshow` can retry.
 pub fn stop_viewer(ctx: &Ctx, output: &str, which: Stop) -> Result<bool> {
-    let files = [viewer_socket(ctx, output), viewer_control(ctx, output), viewer_state(ctx, output)];
+    let files =
+        [viewer_socket(ctx, output), viewer_control(ctx, output), viewer_state(ctx, output), viewer_upstream(ctx, output)];
     if matches!(which, Stop::Any | Stop::Token(_)) && !files.iter().any(|f| f.exists()) {
         return Ok(false);
     }
@@ -332,6 +419,7 @@ pub fn cmd_tab_show(ctx: &Ctx, o: &TabOpts, tab: &str, s: &ShowOpts) -> Result<i
     if !(s.timeout > 0.0 && s.timeout.is_finite()) {
         return Err(Error::new("--timeout must be a positive number of seconds").with_code(exit::USAGE));
     }
+    let sizing = Sizing::from_opts(s)?;
     let foreground = s.wait_viewer || s.until_closed || until_url.is_some();
     let disp = display(ctx)?;
     let timeout_bin = tool(ctx, "timeout")?;
@@ -358,26 +446,38 @@ pub fn cmd_tab_show(ctx: &Ctx, o: &TabOpts, tab: &str, s: &ShowOpts) -> Result<i
     // Unknown is not "not running": never start over (and unlink) a viewer
     // that may be someone else's. Stopping or stopped: start (start_wayvnc
     // waits out a stopping unit).
-    let has_files = [&sock, &viewer_control(ctx, &output), &viewer_state(ctx, &output)].iter().any(|f| f.exists());
-    let running = match ctx.sys.unit_active_state(ctx, &unit).as_deref() {
-        Some(s) if is_running(s) && is_socket(&sock) => true,
-        Some(s) if is_running(s) => {
-            return Err(Error::new(format!(
-                "a viewer of {output} is running without its socket; `agent-display tab unshow {tab}` first"
-            ))
-            .with_code(exit::TEMPFAIL));
-        }
-        Some(s) if stopping_or_stopped(s) => false,
-        // Unknown (systemctl failed) or starting: fine only if nothing of a
-        // viewer is here; systemd-run still refuses a loaded unit.
-        _ if !has_files => false,
-        state => {
-            let why = state.map(|s| format!("it is {s}")).unwrap_or_else(|| "systemctl failed".into());
-            return Err(Error::new(format!(
-                "can't tell whether the viewer of {output} is running ({why}); try again"
-            ))
-            .with_code(exit::TEMPFAIL));
-        }
+    //
+    // Running without its socket: usually a viewer that is ending (its
+    // proxy removes the socket when the last human leaves, then puts the
+    // output's size back and exits): give it ENDING_WAIT to go.
+    let mut ending_tries = 0;
+    let running = loop {
+        let has_files = [&sock, &viewer_control(ctx, &output), &viewer_state(ctx, &output)].iter().any(|f| f.exists());
+        break match ctx.sys.unit_active_state(ctx, &unit).as_deref() {
+            Some(s) if is_running(s) && is_socket(&sock) => true,
+            Some(s) if is_running(s) => {
+                if ending_tries < ENDING_TRIES {
+                    ending_tries += 1;
+                    ctx.sys.sleep(ENDING_STEP);
+                    continue;
+                }
+                return Err(Error::new(format!(
+                    "a viewer of {output} is running without its socket; `agent-display tab unshow {tab}` first"
+                ))
+                .with_code(exit::TEMPFAIL));
+            }
+            Some(s) if stopping_or_stopped(s) => false,
+            // Unknown (systemctl failed) or starting: fine only if nothing of a
+            // viewer is here; systemd-run still refuses a loaded unit.
+            _ if !has_files => false,
+            state => {
+                let why = state.map(|s| format!("it is {s}")).unwrap_or_else(|| "systemctl failed".into());
+                return Err(Error::new(format!(
+                    "can't tell whether the viewer of {output} is running ({why}); try again"
+                ))
+                .with_code(exit::TEMPFAIL));
+            }
+        };
     };
     // The token of the viewer this call will end: one it starts, or one
     // it takes over (None: another waiter owns the running viewer).
@@ -391,6 +491,9 @@ pub fn cmd_tab_show(ctx: &Ctx, o: &TabOpts, tab: &str, s: &ShowOpts) -> Result<i
             let (has, want) = if st.view_only { ("view-only", "interactive") } else { ("interactive", "view-only") };
             bail!("tab {tab} is already shown {has}; `agent-display tab unshow {tab}` first to show it {want}");
         }
+        if let Some(why) = Sizing::conflict(st.sizing.as_ref(), &sizing, s) {
+            bail!("tab {tab} is already shown {why}; `agent-display tab unshow {tab}` first to show it with other size options");
+        }
         if foreground && !st.waiter {
             // Started by a `show` that returned at once: nobody else will
             // end it. Take it over (under the lock: only one waiter does).
@@ -401,11 +504,14 @@ pub fn cmd_tab_show(ctx: &Ctx, o: &TabOpts, tab: &str, s: &ShowOpts) -> Result<i
         (st.view_only, st.expires)
     } else {
         let expires = unix_now() + s.timeout; // before the launch: see VIEWER_GRACE
-        let t = start_viewer(ctx, &disp, &unit, &output, s.view_only, expires, foreground, &timeout_bin)?;
+        let t = start_viewer(ctx, &disp, &unit, &output, s.view_only, &sizing, expires, foreground, &timeout_bin)?;
         token = Some(t);
         (s.view_only, expires)
     };
     drop(lock);
+    // What the human gets now (a resizing view changes it later).
+    let resize = if running { read_state(ctx, &output).and_then(|st| st.sizing).map(|z| z.resize) } else { Some(sizing.resize) };
+    let now = crate::display::sway_json(ctx, &disp, "get_outputs").ok().and_then(|o| vnc_proxy::output_state(&o, &output));
     let left = (expires - unix_now()).max(0.0);
     let sock_s = sock.to_string_lossy().into_owned();
     emit(ctx, vec![
@@ -415,6 +521,9 @@ pub fn cmd_tab_show(ctx: &Ctx, o: &TabOpts, tab: &str, s: &ShowOpts) -> Result<i
         ("viewer_command", format!("vncviewer {sock_s}").into()),
         ("unit", unit.clone().into()),
         ("view_only", view_only.into()),
+        ("resize", resize.map(Value::from).unwrap_or(Value::Null)),
+        ("size", now.map(|(w, h, _)| Value::from(format!("{w}x{h}"))).unwrap_or(Value::Null)),
+        ("scale", now.map(|(_, _, sc)| json!(sc)).unwrap_or(Value::Null)),
         ("timeout", json!((left * 10.0).round() / 10.0)),
         ("already_shown", running.into()),
     ]);
@@ -442,31 +551,53 @@ fn start_viewer(
     unit: &str,
     output: &str,
     view_only: bool,
+    sizing: &Sizing,
     expires: f64,
     waiter: bool,
     timeout_bin: &str,
 ) -> Result<String> {
     ensure_vnc_dir(ctx)?;
-    let (sock, ctl, state) = (viewer_socket(ctx, output), viewer_control(ctx, output), viewer_state(ctx, output));
-    for f in [&sock, &ctl, &state] {
+    let (sock, ctl, state, inner) =
+        (viewer_socket(ctx, output), viewer_control(ctx, output), viewer_state(ctx, output), viewer_upstream(ctx, output));
+    let files = [&sock, &ctl, &state, &inner];
+    for f in files {
         unlink_missing_ok(f);
     }
     // wayvnc dies VIEWER_GRACE after the view's deadline at the latest.
     let kill_in = (expires - unix_now()).max(0.0) + VIEWER_GRACE;
-    let prefix = [timeout_bin.to_string(), "--kill-after=5".into(), fmt_g(kill_in.ceil())];
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let mut prefix = vec![timeout_bin.to_string(), "--kill-after=5".into(), fmt_g(kill_in.ceil())];
+    // The proxy in front of wayvnc (see vnc_proxy.rs).
+    prefix.extend([
+        s(&crate::util::resolve(&ctx.exe)),
+        "vnc-proxy".into(),
+        "--output".into(),
+        output.into(),
+        "--unix-socket".into(),
+        s(&sock),
+        "--upstream".into(),
+        s(&inner),
+    ]);
+    if sizing.resize {
+        prefix.push("--resize".into());
+    }
+    if let Some((w, h)) = sizing.size {
+        prefix.extend(["--size".into(), format!("{w}x{h}")]);
+    }
+    prefix.extend(["--scale".into(), sizing.scale.arg(), "--".into()]);
     let argv = wayvnc_argv(ctx, disp, &prefix, &Wayvnc {
         output,
         ctl: &ctl,
         name: &format!("agent-display {output}"),
         view_only,
         exit_on_disconnect: true,
-        listen: &["--unix-socket".into(), sock.to_string_lossy().into_owned()],
+        listen: &["--unix-socket".into(), s(&inner)],
     })?;
     let mut post: Vec<String> = vec!["/usr/bin/rm".into(), "-f".into(), "--".into()];
-    post.extend([&sock, &ctl, &state].iter().map(|p| p.to_string_lossy().into_owned()));
+    post.extend(files.iter().map(|p| s(p)));
     let ready = || is_socket(&sock);
     if let Err(e) = start_wayvnc(ctx, unit, &argv, Some(&post), &format!("Agent display VNC for one tab ({output})"), &ready) {
-        for f in [&sock, &ctl, &state] {
+        for f in files {
             unlink_missing_ok(f);
         }
         return Err(Error::new(format!("{output}: {}", e.msg)).with_code(e.code));
@@ -476,7 +607,8 @@ fn start_viewer(
     // couldn't start before), so it can't remove this. The ViewerLock keeps
     // every other `show` (the only reader of the options) out until then.
     let token = hex(&random_bytes(8));
-    if let Err(e) = write_state(ctx, output, &ViewerState { view_only, expires, token: token.clone(), waiter }) {
+    let st = ViewerState { view_only, expires, token: token.clone(), waiter, sizing: Some(sizing.clone()) };
+    if let Err(e) = write_state(ctx, output, &st) {
         let _ = ctx.sys.stop_units(ctx, &[unit.to_string()]);
         return Err(e);
     }
