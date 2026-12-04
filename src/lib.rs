@@ -19,6 +19,7 @@ pub mod systemd;
 pub mod tab;
 pub mod typing;
 pub mod util;
+pub mod vnc_proxy;
 pub mod wait;
 
 #[cfg(test)]
@@ -29,6 +30,17 @@ use ctx::Ctx;
 
 /// Run one command line (without argv[0]); returns the exit status.
 pub fn main_with(ctx: &Ctx, argv: &[String]) -> i32 {
+    // Internal: the main process of a `tab show` viewer unit (vnc_proxy.rs).
+    // Not a user command, so not in the parser or its help.
+    if argv.first().is_some_and(|a| a == "vnc-proxy") {
+        return match vnc_proxy::cmd_vnc_proxy(ctx, &argv[1..]) {
+            Ok(code) => code,
+            Err(e) => {
+                ctx.eprintln(&format!("agent-display vnc-proxy: {}", e.msg));
+                e.code
+            }
+        };
+    }
     let cmd = match cli::parse(argv) {
         Ok(c) => c,
         Err(exit) => {

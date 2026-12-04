@@ -214,6 +214,16 @@ sequence of blocking request/response steps with deadlines.
    `view` gained `--exit-on-disconnect`; reusing a running `view` says
    whether that viewer stops by itself (it keeps the options it was
    started with).
+   **Size**: an interactive view follows the viewer's window (TigerVNC
+   RemoteResize). Only that tab's output is resized, 640x480 to 7680x4320,
+   and scale auto turns 2 for a HiDPI-sized window (from 2880x1620, e.g. a
+   maximised viewer on a 5K monitor). The output gets its size and scale
+   back when the view ends. `--size WxH`, `--scale N`, `--no-resize`;
+   `--view-only` keeps the size. The viewer unit runs `agent-display
+   vnc-proxy` in front of wayvnc, which keeps `--disable-resizing` (its own
+   resizing would move the output onto HEADLESS-1). Tab outputs sit in
+   fixed slots (x = 8192 · N), so a resize moves no other output. See
+   [docs/tab-show-size.md](docs/tab-show-size.md).
 10. **JavaScript dialogs** don't wedge tabs: `goto`, `eval`, `shot` and `info`
     enable Page events and answer any dialog that opens while they are
     attached (noted on stderr; stdout unchanged): `alert`/`confirm`/`prompt`
@@ -299,6 +309,15 @@ stall exits 75), the gc guard (optionally against an older binary,
 `--until-url`, `unshow`, `view --exit-on-disconnect`, exit 4 after a real
 close and 5 after `browser stop`, and that the live agent-display units are
 unchanged. Only temp browsers; needs sway, chromium, wayvnc, python3, jq.
+
+`tests/e2e/resize.sh` (same harness) checks `tab show` sizing: a viewer's
+resize request changes only its tab's output (mode, scale; HEADLESS-1 and
+other outputs unchanged, no overlap), Chromium's devicePixelRatio and
+viewport there and in a neighbouring tab, click mapping at scale 2, scale
+auto and bounds, `--view-only`/`--size`/`--scale`, restore on disconnect
+and `unshow`, and, with TigerVNC and Xwayland installed, the real
+`vncviewer` in a throwaway 5120x2880 headless sway
+([docs/tab-show-size.md](docs/tab-show-size.md#verification)).
 
 ## Benchmark
 

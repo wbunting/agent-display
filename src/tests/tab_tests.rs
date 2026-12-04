@@ -1087,3 +1087,19 @@ fn exception_text_prefers_description_then_text() {
     assert_eq!(d(json!({"text": "", "exception": {}})), "exception");
     assert_eq!(d(json!({"text": 7})), "7");
 }
+
+sway_only!(tab_outputs_get_fixed_slots_so_a_resize_moves_no_other, |f: Fx| {
+    let a = f.open(&[]);
+    let b = f.open(&[]);
+    assert_eq!((a["output"].as_str(), b["output"].as_str()), (Some("HEADLESS-2"), Some("HEADLESS-3")));
+    let modes: Vec<String> = f.sw().st().commands.iter().filter(|c| c.contains(" mode --custom ")).cloned().collect();
+    assert_eq!(
+        modes,
+        vec!["output HEADLESS-2 mode --custom 1280x800 position 16384 0", "output HEADLESS-3 mode --custom 1280x800 position 24576 0"]
+    );
+    // Wider than the largest output a viewer can ask for, so slots never
+    // overlap; i32 layout coordinates even for huge output numbers.
+    assert!(crate::tab::TAB_OUTPUT_STRIDE > crate::vnc_proxy::MAX_SIZE.0 as i64);
+    assert_eq!(crate::tab::tab_output_x("HEADLESS-1"), None);
+    assert!(crate::tab::tab_output_x("HEADLESS-999999999").unwrap() + crate::tab::TAB_OUTPUT_STRIDE <= i32::MAX as i64);
+});

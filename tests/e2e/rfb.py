@@ -2,10 +2,17 @@
 in for a human's vncviewer without opening a window anywhere.
 
 usage: python3 -I rfb.py unix:/path/to.sock|tcp:HOST:PORT OUT.png
-           [--click X Y] [--type TEXT] [--hold SECONDS]
+           [--resize W H]... [--resize-wait SECONDS] [--click X Y]
+           [--type TEXT] [--hold SECONDS]
 
 Writes OUT.png (first full frame) and OUT-after.png (after the input), and
-prints one JSON line: {"name", "width", "height", "frames"}.
+prints one JSON line: {"name", "width", "height", "frames", "resizes"}.
+
+--resize asks for a W x H desktop like TigerVNC's RemoteResize does
+(SetDesktopSize, with the ExtendedDesktopSize encoding) before any input;
+Each --resize is followed by --resize-wait seconds (default 3) of frames;
+"resizes" lists every ExtendedDesktopSize answer as [reason, status, w, h]
+(reason 0 server, 1 this client; status 0 ok, 1 prohibited).
 """
 import json
 import socket
@@ -31,7 +38,7 @@ def png(path, w, h, fb):
 
 
 class Rfb:
-    def __init__(self, target):
+    def __init__(self, target, ext_desktop_size=False):
         kind, _, addr = target.partition(':')
         if kind == 'unix':
             self.s = socket.socket(socket.AF_UNIX)
@@ -53,19 +60,22 @@ class Rfb:
         self.name = self.recvn(struct.unpack('>I', self.recvn(4))[0]).decode()
         # 32 bpp, little-endian BGRX; Raw encoding + DesktopSize.
         self.s.sendall(struct.pack('>BxxxBBBBHHHBBBxxx', 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
-        self.s.sendall(struct.pack('>BxH', 2, 2) + struct.pack('>ii', 0, -223))
+        encs = [0, -223] + ([-308] if ext_desktop_size else [])
+        self.s.sendall(struct.pack('>BxH', 2, len(encs)) + struct.pack(f'>{len(encs)}i', *encs))
         self.fb = bytearray(self.w * self.h * 4)
         self.frames = 0
+        self.resizes = []
         self.request(incremental=0)
 
     def recvn(self, n):
-        b = b''
-        while len(b) < n:
-            c = self.s.recv(n - len(b))
-            if not c:
+        b = bytearray(n)
+        view, got = memoryview(b), 0
+        while got < n:
+            k = self.s.recv_into(view[got:], n - got)
+            if not k:
                 raise EOFError('server closed the connection')
-            b += c
-        return b
+            got += k
+        return bytes(b)
 
     def request(self, incremental=1):
         self.s.sendall(struct.pack('>BBHHHH', 3, incremental, 0, 0, self.w, self.h))
@@ -92,6 +102,13 @@ class Rfb:
                     elif enc == -223:
                         self.w, self.h = rw, rh
                         self.fb = bytearray(rw * rh * 4)
+                    elif enc == -308:  # x: reason, y: status
+                        screens = self.recvn(4)[0]
+                        self.recvn(16 * screens)
+                        self.resizes.append([x, y, rw, rh])
+                        if y == 0:
+                            self.w, self.h = rw, rh
+                            self.fb = bytearray(rw * rh * 4)
                 self.frames += 1
                 self.request()
             elif t == 2:
@@ -101,6 +118,10 @@ class Rfb:
                 self.recvn(struct.unpack('>I', self.recvn(4))[0])
             else:
                 raise SystemExit(f'unexpected server message {t}')
+
+    def set_desktop_size(self, w, h):
+        # One screen covering it all, like TigerVNC in a window.
+        self.s.sendall(struct.pack('>BxHHBx', 251, w, h, 1) + struct.pack('>IHHHHI', 0, 0, 0, w, h, 0))
 
     def pointer(self, x, y, mask):
         self.s.sendall(struct.pack('>BBHH', 5, mask, x, y))
@@ -112,9 +133,12 @@ class Rfb:
 
 
 def main(a):
-    c = Rfb(a[0])
+    c = Rfb(a[0], ext_desktop_size='--resize' in a)
     c.pump(2.0)  # the first frames (the very first can be blank)
     png(a[1], c.w, c.h, c.fb)
+    for i in [i for i, x in enumerate(a) if x == '--resize']:  # in order
+        c.set_desktop_size(int(a[i + 1]), int(a[i + 2]))
+        c.pump(float(a[a.index('--resize-wait') + 1]) if '--resize-wait' in a else 3.0)
     if '--click' in a:
         i = a.index('--click')
         x, y = int(a[i + 1]), int(a[i + 2])
@@ -126,7 +150,7 @@ def main(a):
             c.key(ord(ch), False)
     c.pump(float(a[a.index('--hold') + 1]) if '--hold' in a else 0.5)
     png(a[1].replace('.png', '-after.png'), c.w, c.h, c.fb)
-    print(json.dumps({'name': c.name, 'width': c.w, 'height': c.h, 'frames': c.frames}))
+    print(json.dumps({'name': c.name, 'width': c.w, 'height': c.h, 'frames': c.frames, 'resizes': c.resizes}))
     c.s.close()
 
 

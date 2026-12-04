@@ -319,6 +319,9 @@ fn build() -> Parser {
     tsw.opt("--until-url", "until_url", Ty::Str, Val::None);
     tsw.flag("--until-closed", "until_closed");
     tsw.flag("--wait-viewer", "wait_viewer");
+    tsw.opt("--size", "size", Ty::Str, Val::None);
+    tsw.opt("--scale", "scale", Ty::Str, Val::None);
+    tsw.flag("--no-resize", "no_resize");
     tsw.pos("tab", Nargs::One, Ty::Str, Val::None);
     let mut tus = tb.child("unshow");
     tus.pos("tab", Nargs::One, Ty::Str, Val::None);
@@ -837,6 +840,12 @@ pub struct ShowOpts {
     pub wait_viewer: bool,
     /// Seconds the view may stay up.
     pub timeout: f64,
+    /// `--size WxH`: fixed output size for the view (no client resizing).
+    pub size: Option<String>,
+    /// `--scale auto|N` (see vnc_proxy.rs); None: not given (auto).
+    pub scale: Option<String>,
+    /// Keep the output's size: the viewer can't resize it.
+    pub no_resize: bool,
 }
 
 /// `tab wait` conditions (regexes are JavaScript, `RE` or `/RE/flags`).
@@ -1086,6 +1095,9 @@ pub fn parse(argv: &[String]) -> Result<Cmd, Exit> {
                             Some(Val::Float(f)) => *f,
                             _ => 900.0,
                         },
+                        size: os_(&ns, "size"),
+                        scale: os_(&ns, "scale"),
+                        no_resize: b(&ns, "no_resize"),
                     },
                 },
                 "unshow" => Cmd::TabUnshow { tab: s(&ns, "tab") },
@@ -1315,6 +1327,9 @@ mod tests {
             until_closed,
             wait_viewer,
             timeout,
+            size: None,
+            scale: None,
+            no_resize: false,
         };
         assert_eq!(p("tab|show|T").unwrap(), Cmd::TabShow { o: o(), tab: "T".into(), show: show(false, None, false, false, 900.0) });
         assert_eq!(
@@ -1324,6 +1339,11 @@ mod tests {
         // --timeout is the view's lifetime; CDP steps keep their default.
         let Cmd::TabShow { o: opts, .. } = p("tab|show|--port|9425|--timeout|5|T").unwrap() else { panic!() };
         assert_eq!((opts.port, opts.timeout), (Some(9425), 30.0));
+        let Cmd::TabShow { show: sized, .. } = p("tab|show|--size|5120x2880|--scale|2|--no-resize|T").unwrap() else { panic!() };
+        assert_eq!(
+            (sized.size.as_deref(), sized.scale.as_deref(), sized.no_resize),
+            (Some("5120x2880"), Some("2"), true)
+        );
         assert_eq!(p("tab|unshow|T").unwrap(), Cmd::TabUnshow { tab: "T".into() });
         assert_eq!(p("view|--exit-on-disconnect").unwrap(), Cmd::View { port: 5910, view_only: false, exit_on_disconnect: true });
         assert_eq!(err("tab|show"), "agent-display tab show: error: the following arguments are required: tab");
@@ -1347,7 +1367,10 @@ mod tests {
         assert!(tab.contains("  75  no definitive answer (browser stalled or restarting): try again\n"));
         let show = h("tab|show|--help");
         assert!(show.starts_with("usage: agent-display tab show [-h] [--port PORT] [--timeout SECONDS]\n"));
-        assert!(show.contains("  --until-url REGEX  end the view once the tab's URL matches REGEX"));
+        assert!(show.contains("  --until-url REGEX    end the view once the tab's URL matches REGEX"));
+        assert!(show.contains("  --size WIDTHxHEIGHT"), "{show}");
+        assert!(show.contains("  --scale auto|N"), "{show}");
+        assert!(show.contains("  --no-resize"), "{show}");
         assert!(h("tab|unshow|-h").starts_with("usage: agent-display tab unshow [-h] tab\n"));
         assert!(h("tab|unshow|-h").contains("75 if\nthe viewer could not be stopped (try again)"));
         assert!(show.contains("{\"done\": TAB, \"reason\": ..., \"still_shown\": true}"));

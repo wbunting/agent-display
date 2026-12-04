@@ -64,6 +64,22 @@ pub fn valid_tab_output(name: &str) -> bool {
     name.strip_prefix("HEADLESS-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Room each tab output gets in the layout: wider than any output can be
+/// (vnc_proxy::MAX_SIZE, at scale 1 or more).
+pub const TAB_OUTPUT_STRIDE: i64 = 8192;
+
+/// Where tab output HEADLESS-N sits: its own slot, N * TAB_OUTPUT_STRIDE
+/// (HEADLESS-1 is at 0,0). sway would place outputs left to right, so a
+/// shown tab whose output grows (`tab show`) would push every later tab
+/// output along, and for a moment overlap them: a window there briefly
+/// takes the grown output's scale (Chromium reports its devicePixelRatio).
+/// In fixed slots nothing moves.
+pub fn tab_output_x(name: &str) -> Option<i64> {
+    let n: i64 = name.strip_prefix("HEADLESS-")?.parse().ok()?;
+    // Within i32 layout coordinates: slots repeat after ~262k outputs.
+    (n >= 2).then(|| (n % (i32::MAX as i64 / TAB_OUTPUT_STRIDE)) * TAB_OUTPUT_STRIDE)
+}
+
 /// [(port, unit)] for running agent-display browsers (`browser list`), in
 /// the Python dict's order (later duplicates replace earlier values).
 pub fn owned_ports(ctx: &Ctx) -> Vec<(i64, String)> {
@@ -821,7 +837,8 @@ pub fn create_tab_window(ctx: &Ctx, cdp: &mut dyn CdpConn) -> Result<(String, Op
             // Runtime outputs start at wlroots' default size; match the
             // main output so tab viewports follow `start --size`.
             let size = main_output_size(ctx, &disp)?;
-            ctx.sys.sway_cmd(&disp, &format!("output {name} mode --custom {size}"))?;
+            let place = tab_output_x(&name).map(|x| format!(" position {x} 0")).unwrap_or_default();
+            ctx.sys.sway_cmd(&disp, &format!("output {name} mode --custom {size}{place}"))?;
         }
         Ok(())
     })();

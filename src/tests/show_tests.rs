@@ -72,7 +72,7 @@ fn show_serves_only_the_tabs_output_on_a_unix_socket() {
     assert_eq!(
         out.trim_end(),
         format!(
-            r#"{{"shown": "{tab}", "output": "HEADLESS-2", "socket": "{s}", "viewer_command": "vncviewer {s}", "unit": "agent-display-vnc-headless-2", "view_only": false, "timeout": 900.0, "already_shown": false}}"#,
+            r#"{{"shown": "{tab}", "output": "HEADLESS-2", "socket": "{s}", "viewer_command": "vncviewer {s}", "unit": "agent-display-vnc-headless-2", "view_only": false, "resize": true, "size": "1280x800", "scale": 1.0, "timeout": 900.0, "already_shown": false}}"#,
             s = sock.display()
         )
     );
@@ -82,10 +82,26 @@ fn show_serves_only_the_tabs_output_on_a_unix_socket() {
     assert_eq!(argv[0], "agent-display-vnc-headless-2");
     let tail: Vec<&str> = argv.iter().skip_while(|a| !a.ends_with("/timeout")).map(String::as_str).collect();
     let bin = f.t.root.join("bin");
+    let inner = f.t.rt.join("agent-display/vnc/HEADLESS-2.inner");
+    let exe = crate::util::resolve(&std::env::current_exe().unwrap());
     let want = vec![
         bin.join("timeout").to_string_lossy().into_owned(),
         "--kill-after=5".into(),
         "902".into(), // wayvnc's own timer: 2 s after the view's deadline
+        // The relay in front of wayvnc: the public socket, resizing only
+        // this output (vnc_proxy.rs).
+        exe.to_string_lossy().into_owned(),
+        "vnc-proxy".into(),
+        "--output".into(),
+        "HEADLESS-2".into(),
+        "--unix-socket".into(),
+        sock.to_string_lossy().into_owned(),
+        "--upstream".into(),
+        inner.to_string_lossy().into_owned(),
+        "--resize".into(),
+        "--scale".into(),
+        "auto".into(),
+        "--".into(),
         bin.join("wayvnc").to_string_lossy().into_owned(),
         "--exit-on-disconnect".into(),
         format!("--config={}", f.t.rt.join("agent-display/wayvnc.config").display()),
@@ -95,7 +111,7 @@ fn show_serves_only_the_tabs_output_on_a_unix_socket() {
         "--render-cursor".into(),
         "--name=agent-display HEADLESS-2".into(),
         "--unix-socket".into(),
-        sock.to_string_lossy().into_owned(),
+        inner.to_string_lossy().into_owned(),
     ];
     assert_eq!(tail, want.iter().map(String::as_str).collect::<Vec<_>>());
     // Only that output; no TCP address, no desktop-wide capture.
@@ -118,6 +134,69 @@ fn view_only_disables_input_and_timeout_bounds_the_view() {
     let i = argv.iter().position(|a| a == "--kill-after=5").unwrap();
     assert_eq!(argv[i + 1], "122");
     assert!(argv.contains(&"--disable-input".to_string()));
+    // The agent still drives a view-only tab: its size stays.
+    assert!(!argv.contains(&"--resize".to_string()));
+    assert_eq!(lines(&out)[0]["resize"], false);
+}
+
+#[test]
+fn size_and_scale_options_reach_the_proxy_and_are_recorded() {
+    let f = fx();
+    let (tab, _) = opened(&f);
+    let (code, out, err) = f.cli(&["show", "--size", "5120x2880", "--scale", "2", &tab]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(lines(&out)[0]["resize"], false, "a fixed --size: the viewer can't resize it");
+    let argv = &viewer_runs(&f)[0];
+    let proxy: Vec<&str> = argv
+        .iter()
+        .skip_while(|a| *a != "vnc-proxy")
+        .take_while(|a| *a != "--")
+        .map(String::as_str)
+        .collect();
+    assert!(proxy.ends_with(&["--size", "5120x2880", "--scale", "2"]), "{proxy:?}");
+    assert!(!proxy.contains(&"--resize"));
+    // wayvnc itself never resizes anything.
+    assert!(argv.contains(&"--disable-resizing".to_string()));
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(f.t.rt.join("agent-display/vnc/HEADLESS-2.json")).unwrap()).unwrap();
+    assert_eq!(state["sizing"], json!({"resize": false, "size": "5120x2880", "scale": "2"}));
+    // A second show asking for other sizes is refused; one that doesn't
+    // ask reuses the viewer.
+    let (code, _, err) = f.cli(&["show", "--size", "2560x1440", &tab]);
+    assert_eq!(code, 1);
+    assert!(err.contains("already shown at a fixed 5120x2880"), "{err}");
+    let (code, _, err) = f.cli(&["show", "--scale", "1", &tab]);
+    assert_eq!(code, 1);
+    assert!(err.contains("already shown with --scale 2"), "{err}");
+    let (code, out, _) = f.cli(&["show", "--size", "5120x2880", &tab]);
+    assert_eq!((code, lines(&out)[0]["already_shown"].clone()), (0, json!(true)));
+    let (code, out, _) = f.cli(&["show", &tab]);
+    assert_eq!((code, lines(&out)[0]["already_shown"].clone()), (0, json!(true)));
+    assert_eq!(viewer_runs(&f).len(), 1);
+}
+
+#[test]
+fn a_resizing_view_refuses_no_resize_and_usage_errors_exit_2() {
+    let f = fx();
+    let (tab, _) = opened(&f);
+    assert_eq!(f.cli(&["show", &tab]).0, 0);
+    let (code, _, err) = f.cli(&["show", "--no-resize", &tab]);
+    assert_eq!(code, 1);
+    assert!(err.contains("already shown resizing with the viewer"), "{err}");
+    for (args, msg) in [
+        (vec!["show", "--size", "big", &tab], "--size must be WIDTHxHEIGHT"),
+        (vec!["show", "--size", "100x100", &tab], "outside 640x480 .. 7680x4320"),
+        (vec!["show", "--scale", "0.5", &tab], "--scale must be auto or 1 to 4"),
+    ] {
+        let (code, _, err) = f.cli(&args);
+        assert_eq!(code, 2, "{args:?}");
+        assert!(err.contains(msg), "{err}");
+    }
+    // Unshow removes wayvnc's inner socket with the rest.
+    let inner = f.t.rt.join("agent-display/vnc/HEADLESS-2.inner");
+    std::fs::write(&inner, "").unwrap();
+    assert_eq!(f.cli(&["unshow", &tab]).0, 0);
+    assert!(!inner.exists());
 }
 
 #[test]

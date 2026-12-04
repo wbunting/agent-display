@@ -157,12 +157,22 @@ pub fn outputs_summary(ctx: &Ctx, disp: &Disp) -> Result<String> {
         .map(|a| {
             a.iter()
                 .map(|o| {
-                    format!(
-                        "{} {}x{}",
-                        o["name"].as_str().unwrap_or(""),
-                        json::dumps(&o["rect"]["width"], true),
-                        json::dumps(&o["rect"]["height"], true)
-                    )
+                    let name = o["name"].as_str().unwrap_or("");
+                    // Pixels and scale (a tab shown to a HiDPI viewer, see
+                    // vnc_proxy.rs); the logical size when they differ.
+                    match crate::vnc_proxy::output_state(&outs, name) {
+                        Some((w, h, sc)) if sc != 1.0 => format!(
+                            "{name} {w}x{h} scale {} ({}x{} logical)",
+                            crate::util::fmt_g(sc),
+                            json::dumps(&o["rect"]["width"], true),
+                            json::dumps(&o["rect"]["height"], true)
+                        ),
+                        _ => format!(
+                            "{name} {}x{}",
+                            json::dumps(&o["rect"]["width"], true),
+                            json::dumps(&o["rect"]["height"], true)
+                        ),
+                    }
                 })
                 .collect()
         })
@@ -565,7 +575,9 @@ pub struct Wayvnc<'a> {
 /// argv for a wayvnc unit: the agent display's minimal env, `prefix` (e.g.
 /// a `timeout` wrapper), then wayvnc with an empty config (never the
 /// user's ~/.config/wayvnc: their tailnet listener and credentials), its
-/// own control socket, one output and no resizing.
+/// own control socket, one output and no resizing: wayvnc's resizing
+/// would move the output to 0,0, over HEADLESS-1. A `tab show` resizes its
+/// own output through vnc_proxy.rs instead; `view` (HEADLESS-1) never.
 pub fn wayvnc_argv(ctx: &Ctx, disp: &Disp, prefix: &[String], w: &Wayvnc) -> Result<Vec<String>> {
     let wayvnc = which("wayvnc", &ctx.env).ok_or_else(|| Error::new(format!("wayvnc not found ({})", install_hint("wayvnc"))))?;
     let config = ctx.runtime_dir().join("wayvnc.config");
